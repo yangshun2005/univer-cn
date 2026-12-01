@@ -1,0 +1,533 @@
+/**
+ * Copyright 2023-present DreamNum Co., Ltd.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import type { Dependency, ICommand, IWorkbookData, Workbook, Worksheet } from '@univerjs/core';
+import type { FFormula } from '@univerjs/engine-formula/facade';
+import type { IMessageProtocol } from '@univerjs/rpc';
+import {
+    CellValueType,
+    ICommandService,
+    ILogService,
+    Inject,
+    Injector,
+    InterceptorEffectEnum,
+    IUniverInstanceService,
+    LocaleService,
+    LocaleType,
+    LogLevel,
+    Plugin,
+    Univer,
+    UniverInstanceType,
+} from '@univerjs/core';
+import { FUniver } from '@univerjs/core/facade';
+import {
+    CalculateController,
+    ErrorType,
+    FormulaDataModel,
+    SetArrayFormulaDataMutation,
+    SetFormulaCalculationNotificationMutation,
+    SetFormulaCalculationResultMutation,
+    SetFormulaCalculationStartMutation,
+    SetTriggerFormulaCalculationStartMutation,
+    UniverFormulaEnginePlugin,
+} from '@univerjs/engine-formula';
+import {
+    ChannelService,
+    DataSyncPrimaryController,
+    DataSyncReplicaController,
+    IRemoteInstanceService,
+    IRemoteSyncService,
+    IRPCChannelService,
+    RemoteSyncPrimaryService,
+    WebWorkerRemoteInstanceService,
+} from '@univerjs/rpc';
+import { INTERCEPTOR_POINT, SetRangeValuesMutation, SetWorksheetOrderMutation, SheetInterceptorService, UniverSheetsPlugin } from '@univerjs/sheets';
+import { ReplaySubject } from 'rxjs';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createFacadeTestBed } from '../../facade/__tests__/create-test-bed';
+import formulaEnUS from '../../locale/en-US';
+import { UniverSheetsFormulaPlugin } from '../../plugin';
+import { UniverRemoteSheetsFormulaPlugin } from '../../worker';
+import { ArrayFormulaCellInterceptorController } from '../array-formula-cell-interceptor.controller';
+import '@univerjs/engine-formula/facade';
+
+function createWorkbookData(): IWorkbookData {
+    return {
+        id: 'test',
+        appVersion: '3.0.0-alpha',
+        locale: LocaleType.EN_US,
+        name: 'test',
+        sheetOrder: ['sheet1'],
+        sheets: {
+            sheet1: {
+                id: 'sheet1',
+                name: 'Sheet1',
+                rowCount: 20,
+                columnCount: 20,
+                cellData: {
+                    1: {
+                        1: { v: '1.2300000000000002', t: CellValueType.NUMBER },
+                    },
+                    2: {
+                        2: { v: 'stale', t: CellValueType.STRING },
+                    },
+                    3: {
+                        0: { f: '=SUM(A1)' },
+                        1: { f: '=SUM(A1)' },
+                        2: { f: '=SKIP()', x: 1 } as unknown as never,
+                        3: {},
+                    },
+                },
+            },
+        },
+        styles: {},
+    };
+}
+
+function createControllerTestBed() {
+    const dependencies: Dependency[] = [[ArrayFormulaCellInterceptorController]];
+
+    return createFacadeTestBed(createWorkbookData(), dependencies);
+}
+
+function getInterceptedCell(worksheet: Worksheet, workbook: Workbook, row: number, col: number, interceptorService: SheetInterceptorService) {
+    const rawData = worksheet.getCellRaw(row, col);
+
+    return interceptorService.fetchThroughInterceptors(INTERCEPTOR_POINT.CELL_CONTENT, InterceptorEffectEnum.Value)(
+        rawData,
+        {
+            unitId: workbook.getUnitId(),
+            subUnitId: worksheet.getSheetId(),
+            row,
+            col,
+            worksheet,
+            workbook,
+            rawData,
+        }
+    );
+}
+
+describe('ArrayFormulaCellInterceptorController', () => {
+    let testBed: ReturnType<typeof createControllerTestBed>;
+
+    afterEach(() => {
+        testBed?.univer.dispose();
+    });
+
+    it('should intercept array formula cells with default values, precision cleanup, raw passthrough and array values', () => {
+        testBed = createControllerTestBed();
+        const commandService = testBed.injector.get(ICommandService);
+        const formulaDataModel = testBed.injector.get(FormulaDataModel);
+        const interceptorService = testBed.injector.get(SheetInterceptorService);
+        const workbook = testBed.sheet as Workbook;
+        const worksheet = workbook.getActiveSheet()!;
+        commandService.registerCommand(SetArrayFormulaDataMutation);
+        testBed.injector.get(ArrayFormulaCellInterceptorController);
+
+        formulaDataModel.setArrayFormulaCellData({
+            test: {
+                sheet1: {
+                    0: {
+                        0: { v: null, t: null },
+                    },
+                    1: {
+                        1: { v: 99, t: CellValueType.NUMBER },
+                    },
+                    2: {
+                        2: { v: 7, t: CellValueType.NUMBER },
+                    },
+                    3: {
+                        3: { v: '#DIV/0!', t: CellValueType.STRING },
+                    },
+                },
+            },
+        });
+
+        expect(getInterceptedCell(worksheet, workbook, 0, 0, interceptorService)).toEqual({
+            v: 0,
+            t: CellValueType.NUMBER,
+            isInArrayFormulaRange: true,
+        });
+        expect(getInterceptedCell(worksheet, workbook, 1, 1, interceptorService)).toEqual({
+            v: 99,
+            t: CellValueType.NUMBER,
+            isInArrayFormulaRange: true,
+        });
+        expect(getInterceptedCell(worksheet, workbook, 2, 2, interceptorService)).toEqual({
+            v: 7,
+            t: CellValueType.NUMBER,
+            isInArrayFormulaRange: true,
+        });
+        expect(getInterceptedCell(worksheet, workbook, 3, 3, interceptorService)).toEqual({
+            v: '#DIV/0!',
+            t: CellValueType.STRING,
+            isInArrayFormulaRange: true,
+        });
+        expect(getInterceptedCell(worksheet, workbook, 4, 4, interceptorService)).toBeUndefined();
+    });
+});
+
+const unitId = 'test';
+const subUnitId = 'sheet1';
+
+function createPairedMessageProtocols(): [IMessageProtocol, IMessageProtocol] {
+    const mainToWorker$ = new ReplaySubject<unknown>(1);
+    const workerToMain$ = new ReplaySubject<unknown>(1);
+
+    return [
+        {
+            send(message: unknown) {
+                mainToWorker$.next(message);
+            },
+            onMessage: workerToMain$.asObservable(),
+        },
+        {
+            send(message: unknown) {
+                workerToMain$.next(message);
+            },
+            onMessage: mainToWorker$.asObservable(),
+        },
+    ];
+}
+
+function waitForMicrotasks(count = 4): Promise<void> {
+    let promise = Promise.resolve();
+    for (let i = 0; i < count; i++) {
+        promise = promise.then(() => undefined);
+    }
+
+    return promise;
+}
+
+function registerCommand(commandService: ICommandService, command: ICommand) {
+    try {
+        commandService.registerCommand(command);
+    } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes('has been registered before')) {
+            throw error;
+        }
+    }
+}
+
+async function waitForCondition(condition: () => boolean): Promise<void> {
+    for (let i = 0; i < 20; i++) {
+        if (condition()) {
+            return;
+        }
+
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+
+    throw new Error('Timed out waiting for condition.');
+}
+
+function createWorkerWorkbookData(): IWorkbookData {
+    const sourceCellData: NonNullable<IWorkbookData['sheets'][string]['cellData']> = {};
+
+    for (let row = 2; row <= 9; row++) {
+        sourceCellData[row] = {};
+        for (let column = 2; column <= 6; column++) {
+            sourceCellData[row]![column] = {
+                v: row + column,
+                t: 2,
+            };
+        }
+    }
+
+    return {
+        id: unitId,
+        appVersion: '3.0.0-alpha',
+        locale: LocaleType.EN_US,
+        name: '',
+        sheetOrder: [subUnitId],
+        styles: {},
+        sheets: {
+            [subUnitId]: {
+                id: subUnitId,
+                name: 'Sheet1',
+                rowCount: 30,
+                columnCount: 20,
+                cellData: {
+                    ...sourceCellData,
+                    12: {
+                        6: {
+                            f: '=C3:G10',
+                        },
+                    },
+                },
+            },
+        },
+    };
+}
+
+function createWorkerFormulaTestBed(workbookData = createWorkerWorkbookData()) {
+    const [mainProtocol, workerProtocol] = createPairedMessageProtocols();
+
+    class MainRPCPlugin extends Plugin {
+        static override pluginName = 'test-main-rpc-plugin';
+
+        constructor(
+            _config: undefined,
+            @Inject(Injector) override readonly _injector: Injector
+        ) {
+            super();
+        }
+
+        override onStarting(): void {
+            this._injector.add([IRPCChannelService, {
+                useFactory: function createChannelService() {
+                    return new ChannelService(mainProtocol);
+                },
+            }]);
+            this._injector.add([DataSyncPrimaryController]);
+            this._injector.add([IRemoteSyncService, { useClass: RemoteSyncPrimaryService }]);
+            this._injector.get(DataSyncPrimaryController);
+        }
+    }
+
+    class WorkerRPCPlugin extends Plugin {
+        static override pluginName = 'test-worker-rpc-plugin';
+
+        constructor(
+            _config: undefined,
+            @Inject(Injector) override readonly _injector: Injector
+        ) {
+            super();
+        }
+
+        override onStarting(): void {
+            this._injector.add([IRPCChannelService, {
+                useFactory: function createChannelService() {
+                    return new ChannelService(workerProtocol);
+                },
+            }]);
+            this._injector.add([IRemoteInstanceService, { useClass: WebWorkerRemoteInstanceService }]);
+            this._injector.add([DataSyncReplicaController]);
+            this._injector.get(DataSyncReplicaController);
+        }
+    }
+
+    const workerUniver = new Univer({
+        locale: LocaleType.EN_US,
+        locales: {
+            [LocaleType.EN_US]: formulaEnUS,
+        },
+        logLevel: LogLevel.SILENT,
+    });
+    workerUniver.__getInjector().get(LocaleService).setDirection('ltr');
+    workerUniver.registerPlugins([
+        [UniverSheetsPlugin, { onlyRegisterFormulaRelatedMutations: true }],
+        [UniverFormulaEnginePlugin],
+        [WorkerRPCPlugin],
+        [UniverRemoteSheetsFormulaPlugin],
+    ]);
+
+    const mainUniver = new Univer({
+        locale: LocaleType.EN_US,
+        locales: {
+            [LocaleType.EN_US]: formulaEnUS,
+        },
+        logLevel: LogLevel.SILENT,
+    });
+    mainUniver.__getInjector().get(LocaleService).setDirection('ltr');
+    mainUniver.registerPlugins([
+        [MainRPCPlugin],
+        [UniverSheetsPlugin, { notExecuteFormula: true }],
+        [UniverFormulaEnginePlugin, { notExecuteFormula: true }],
+        [UniverSheetsFormulaPlugin, { notExecuteFormula: true }],
+    ]);
+
+    const mainInjector = mainUniver.__getInjector();
+    const workerInjector = workerUniver.__getInjector();
+    const mainCommandService = mainInjector.get(ICommandService);
+    const workerCommandService = workerInjector.get(ICommandService);
+
+    mainInjector.get(ILogService).setLogLevel(LogLevel.SILENT);
+    workerInjector.get(ILogService).setLogLevel(LogLevel.SILENT);
+
+    const sheet = mainUniver.createUnit<IWorkbookData, Workbook>(UniverInstanceType.UNIVER_SHEET, workbookData);
+
+    return {
+        commandService: mainCommandService,
+        formulaDataModel: mainInjector.get(FormulaDataModel),
+        mainUniver,
+        sheet,
+        workerCommandService,
+        workerFormulaEngine: FUniver.newAPI(workerUniver).getFormula() as FFormula,
+        workerInjector,
+        workerInstanceService: workerInjector.get(IUniverInstanceService),
+        workerUniver,
+    };
+}
+
+describe('ArrayFormulaCellInterceptorController with remote calculation', () => {
+    let testBed: ReturnType<typeof createWorkerFormulaTestBed>;
+    let commandService: ICommandService;
+    let formulaDataModel: FormulaDataModel;
+    let worksheet: Worksheet;
+
+    afterEach(() => {
+        testBed.mainUniver.dispose();
+        testBed.workerUniver.dispose();
+    });
+
+    async function calculateInWorker(startOnMain?: () => void) {
+        await waitForCondition(() => testBed.workerInstanceService.getUnit(unitId) != null);
+        [
+            SetArrayFormulaDataMutation,
+            SetFormulaCalculationNotificationMutation,
+            SetFormulaCalculationResultMutation,
+            SetFormulaCalculationStartMutation,
+            SetRangeValuesMutation,
+        ].forEach((command) => {
+            registerCommand(commandService, command);
+            registerCommand(testBed.workerCommandService, command);
+        });
+        testBed.workerInjector.get(CalculateController);
+
+        const calculationEnd = new Promise<void>((resolve) => {
+            const disposable = testBed.workerFormulaEngine.calculationEnd(() => {
+                disposable.dispose();
+                resolve();
+            });
+        });
+
+        // Also wait for the calculation result to be synced back to the main thread.
+        const resultSyncedToMain = new Promise<void>((resolve) => {
+            const disposable = commandService.onCommandExecuted((commandInfo) => {
+                if (commandInfo.id === SetFormulaCalculationResultMutation.id) {
+                    disposable.dispose();
+                    resolve();
+                }
+            });
+        });
+
+        if (startOnMain) {
+            startOnMain();
+        } else {
+            testBed.workerCommandService.syncExecuteCommand(SetFormulaCalculationStartMutation.id, { forceCalculation: true }, { onlyLocal: true });
+        }
+        await calculationEnd;
+        await resultSyncedToMain;
+        await waitForMicrotasks(2);
+    }
+
+    async function setCell(row: number, column: number, value: number) {
+        await commandService.executeCommand(SetRangeValuesMutation.id, {
+            unitId,
+            subUnitId,
+            cellValue: {
+                [row]: {
+                    [column]: {
+                        v: value,
+                        t: 2,
+                    },
+                },
+            },
+        });
+    }
+
+    it('applies the main thread calculation region in the formula replica', async () => {
+        const data = createWorkerWorkbookData();
+        data.sheets[subUnitId].cellData = {
+            0: {
+                0: { v: 100000, t: CellValueType.NUMBER },
+                1: { f: '=TEXT(A1,"#,##0")' },
+            },
+        };
+        testBed = createWorkerFormulaTestBed(data);
+        commandService = testBed.commandService;
+        const api = FUniver.newAPI(testBed.mainUniver);
+        const startOnMain = () => {
+            commandService.syncExecuteCommand(SetTriggerFormulaCalculationStartMutation.id, { forceCalculation: true }, { onlyLocal: true });
+        };
+
+        api.setRegion('en-IN');
+        await calculateInWorker(startOnMain);
+        const sheet = testBed.sheet.getSheetBySheetId(subUnitId)!;
+        expect(sheet.getCellRaw(0, 1)?.v).toBe('1,00,000');
+
+        await calculateInWorker(() => api.setRegion('en-US'));
+        expect(sheet.getCellRaw(0, 1)?.v).toBe('100,000');
+
+        api.setRegion('bn-BD');
+        const result = await api.getFormula().executeFormulas({ [unitId]: { [subUnitId]: { 0: { 0: ['=TEXT(123456789,"#,##0")'] } } } });
+        expect(result[unitId]?.[subUnitId]?.[0]?.[0]?.[0]?.value).toBe('12,34,56,789');
+    });
+
+    it('should synchronize worksheet moves to a formula-only replica before recalculation', async () => {
+        const data = createWorkerWorkbookData();
+        data.sheetOrder = [subUnitId, 'start', 'end', 'middle'];
+        data.sheets[subUnitId].cellData = { 0: { 0: { f: '=SUM(Start:End!A1)' } } };
+        for (const [id, name, value] of [['start', 'Start', 1], ['end', 'End', 2], ['middle', 'Middle', 3]] as const) {
+            data.sheets[id] = { id, name, rowCount: 20, columnCount: 20, cellData: { 0: { 0: { v: value, t: CellValueType.NUMBER } } } };
+        }
+        testBed = createWorkerFormulaTestBed(data);
+        commandService = testBed.commandService;
+        const sync = testBed.mainUniver.__getInjector().get(DataSyncPrimaryController);
+        await sync.waitForPendingMutations();
+        await calculateInWorker();
+        const replica = testBed.workerInstanceService.getUnit<Workbook>(unitId)!;
+        expect(testBed.sheet.getSheetBySheetId(subUnitId)!.getCellRaw(0, 0)?.v).toBe(3);
+
+        for (const [fromOrder, toOrder, total] of [[3, 2, 6], [2, 3, 3]]) {
+            expect(commandService.syncExecuteCommand(SetWorksheetOrderMutation.id, {
+                unitId,
+                subUnitId: 'middle',
+                fromOrder,
+                toOrder,
+            }, { onlyLocal: true })).toBe(true);
+            await sync.waitForPendingMutations();
+            expect(replica.getSheetOrders()).toEqual(testBed.sheet.getSheetOrders());
+            await calculateInWorker();
+            expect(replica.getSheetBySheetId(subUnitId)!.getCellRaw(0, 0)?.v).toBe(total);
+            expect(testBed.sheet.getSheetBySheetId(subUnitId)!.getCellRaw(0, 0)?.v).toBe(total);
+        }
+    });
+
+    it('should preserve multiple real blockers inside a spilled array reference formula', async () => {
+        testBed = createWorkerFormulaTestBed();
+        testBed.mainUniver.__getInjector().get(ArrayFormulaCellInterceptorController);
+        commandService = testBed.commandService;
+        formulaDataModel = testBed.formulaDataModel;
+        worksheet = testBed.sheet.getSheetBySheetId(subUnitId) as Worksheet;
+
+        await calculateInWorker();
+
+        expect(formulaDataModel.getArrayFormulaRange()[unitId]?.[subUnitId]?.[12]?.[6]).toEqual({
+            startRow: 12,
+            startColumn: 6,
+            endRow: 19,
+            endColumn: 10,
+        });
+
+        await setCell(14, 9, 333);
+        await calculateInWorker();
+
+        expect(worksheet.getCellRaw(12, 6)?.v).toBe(ErrorType.SPILL);
+        expect(worksheet.getCellRaw(14, 9)?.v).toBe(333);
+        expect(formulaDataModel.getArrayFormulaCellData()[unitId]?.[subUnitId]?.[14]?.[9]).toBeUndefined();
+
+        await setCell(15, 9, 444);
+        await calculateInWorker();
+
+        expect(worksheet.getCellRaw(12, 6)?.v).toBe(ErrorType.SPILL);
+        expect(worksheet.getCellRaw(14, 9)?.v).toBe(333);
+        expect(worksheet.getCellRaw(15, 9)?.v).toBe(444);
+        expect(formulaDataModel.getArrayFormulaCellData()[unitId]?.[subUnitId]?.[14]?.[9]).toBeUndefined();
+        expect(formulaDataModel.getArrayFormulaCellData()[unitId]?.[subUnitId]?.[15]?.[9]).toBeUndefined();
+    });
+});

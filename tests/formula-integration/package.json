@@ -1,0 +1,25 @@
+{
+    "name": "formula-integration-test",
+    "private": true,
+    "author": "DreamNum <developer@univer.ai>",
+    "license": "Apache-2.0",
+    "scripts": {
+        "test": "vitest run",
+        "test:watch": "vitest",
+        "coverage": "vitest run --coverage",
+        "typecheck": "tsrs --noEmit"
+    },
+    "dependencies": {
+        "@univerjs/core": "workspace:*",
+        "@univerjs/engine-formula": "workspace:*",
+        "@univerjs/sheets": "workspace:*",
+        "@univerjs/sheets-filter": "workspace:*",
+        "@univerjs/sheets-formula": "workspace:*"
+    },
+    "devDependencies": {
+        "@univerjs-infra/shared": "workspace:*",
+        "@univerjs/sheets-numfmt": "workspace:*",
+        "tsrs": "7.1.0-beta.tsrs6",
+        "vitest": "^5.1.2"
+    }
+}
